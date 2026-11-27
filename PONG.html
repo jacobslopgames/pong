@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>PONG</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background-color: #000000;
+    color: #ffffff;
+    font-family: "Courier New", Courier, monospace;
+    overflow: hidden;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+
+  /* Subtle CRT raster lines and faint horizontal tracking bar */
+  #raster-overlay {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 20;
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0) 0px,
+      rgba(255, 255, 255, 0) 2px,
+      rgba(0, 0, 0, 0.35) 3px,
+      rgba(0, 0, 0, 0.35) 4px
+    );
+  }
+
+  #static-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 15;
+    opacity: 0.08;
+    mix-blend-mode: screen;
+    image-rendering: pixelated;
+  }
+
+  /* Full-screen raw 4:3 game viewport with slight horizontal stretch */
+  #screen-wrapper {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    /* Barely perceptible horizontal stretch (~3.5%) */
+    transform: scaleX(1.035);
+  }
+
+  /* DOS Boot Screen */
+  #dos-boot {
+    width: 100%;
+    max-width: 820px;
+    padding: 32px;
+    font-size: 20px;
+    line-height: 1.45;
+    color: #e6e6e6;
+    z-index: 10;
+  }
+
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    margin-top: 8px;
+  }
+
+  #dos-cmd {
+    background: transparent;
+    border: none;
+    outline: none;
+    color: #ffffff;
+    font-family: "Courier New", Courier, monospace;
+    font-size: 20px;
+    text-transform: uppercase;
+    width: 320px;
+    caret-color: #ffffff;
+  }
+
+  /* Low-res native raster canvas scaled crisp (less bits / chunkier pixels) */
+  #pong-canvas {
+    display: none;
+    width: min(100vw, 133.33vh);
+    height: min(75vw, 100vh);
+    background: #000000;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+
+  .hidden {
+    display: none !important;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="static-canvas"></canvas>
+<div id="raster-overlay"></div>
+
+<div id="screen-wrapper">
+  <!-- Minimalist Monochrome DOS Prompt -->
+  <div id="dos-boot">
+    <div>MS-DOS Version 3.30</div>
+    <br>
+    <div>C:\&gt; TYPE PLAY OR MOVE JOYSTICK</div>
+    <div id="boot-msg"></div>
+    <div class="cmd-row">
+      <span>C:\&gt;&nbsp;</span>
+      <input type="text" id="dos-cmd" autofocus autocomplete="off" spellcheck="false" />
+    </div>
+  </div>
+
+  <!-- Authentic low-bit raster canvas (256x192 resolution = chunky hardware pixels) -->
+  <canvas id="pong-canvas" width="256" height="192"></canvas>
+</div>
+
+<script>
+  // --- SUBTLE MONOCHROME RF STATIC ---
+  const staticCanvas = document.getElementById('static-canvas');
+  const sCtx = staticCanvas.getContext('2d');
+  staticCanvas.width = 160;
+  staticCanvas.height = 120;
+
+  let rollY = 0;
+  function drawStatic() {
+    const img = sCtx.createImageData(staticCanvas.width, staticCanvas.height);
+    const buf = new Uint32Array(img.data.buffer);
+    for (let i = 0; i < buf.length; i++) {
+      if (Math.random() < 0.16) {
+        const v = (Math.random() * 220) | 0;
+        buf[i] = (255 << 24) | (v << 16) | (v << 8) | v;
+      }
+    }
+    sCtx.putImageData(img, 0, 0);
+
+    // Subtle rolling analog interference band
+    rollY = (rollY + 0.6) % staticCanvas.height;
+    sCtx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    sCtx.fillRect(0, rollY, staticCanvas.width, 4);
+
+    // Occasional horizontal sync jitter line
+    if (Math.random() < 0.05) {
+      sCtx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      sCtx.fillRect(0, (Math.random() * staticCanvas.height) | 0, staticCanvas.width, 1);
+    }
+
+    requestAnimationFrame(drawStatic);
+  }
+  drawStatic();
+
+  // --- ORIGINAL 1972 PONG DISCRETE SQUARE-WAVE TONES ---
+  let audioCtx = null;
+  function tone(freq, sec) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.06, audioCtx.currentTime);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + sec);
+    } catch (e) {}
+  }
+
+  // --- DOM & STATE ---
+  const dosBoot = document.getElementById('dos-boot');
+  const dosCmd = document.getElementById('dos-cmd');
+  const bootMsg = document.getElementById('boot-msg');
+  const canvas = document.getElementById('pong-canvas');
+  const ctx = canvas.getContext('2d');
+
+  // Native low-res grid (256 x 192 = fewer bits, chunkier hardware pixels)
+  const W = 256;
+  const H = 192;
+
+  let state = 'DOS'; // 'DOS', 'ATTRACT', 'PLAY', 'OVER'
+  let twoPlayer = false;
+  const WIN_SCORE = 11;
+
+  // Paddle & Ball geometry scaled for 256x192 raster
+  const PADDLE_W = 4;
+  const PADDLE_H = 22;
+  const PADDLE_MARGIN = 18;
+  const PADDLE_SPEED = 2.4;
+
+  const p1 = { x: PADDLE_MARGIN, y: (H - PADDLE_H) / 2, score: 0 };
+  const p2 = { x: W - PADDLE_MARGIN - PADDLE_W, y: (H - PADDLE_H) / 2, score: 0 };
+
+  const BASE_SPEED = 1.65;
+  const SPEED_INCREMENT = 0.01;
+  const ball = {
+    x: W / 2,
+    y: H / 2,
+    size: 4,
+    speed: BASE_SPEED,
+    vx: BASE_SPEED,
+    vy: 0.6,
+    serveTimer: 0
+  };
+
+  // --- KEYBOARD INPUT ---
+  const keys = {};
+  document.addEventListener('click', () => {
+    if (state === 'DOS') dosCmd.focus();
+  });
+
+  dosCmd.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const val = dosCmd.value.trim().toUpperCase();
+      if (val === 'PLAY' || val === 'PONG' || val === 'PONG.EXE') {
+        enterAttractMode();
+      } else {
+        bootMsg.textContent = 'Bad command or file name';
+        dosCmd.value = '';
+      }
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    keys[e.key.toLowerCase()] = true;
+    keys[e.key] = true;
+
+    if (state === 'ATTRACT' || state === 'OVER') {
+      if (e.key === '1') startMatch(false);
+      else if (e.key === '2') startMatch(true);
+    } else if (state === 'PLAY' && e.key === 'Escape') {
+      state = 'ATTRACT';
+      p1.score = 0;
+      p2.score = 0;
+      serveBall(1);
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    keys[e.key.toLowerCase()] = false;
+    keys[e.key] = false;
+  });
+
+  // --- JOYSTICK / GAMEPAD SUPPORT ---
+  let prevButtons = {};
+
+  function pollGamepads() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let p1StickY = 0;
+    let p2StickY = 0;
+    let anyStickMoved = false;
+    let anyButtonPressed = false;
+    let btnAPressed = false;
+    let btnBPressed = false;
+
+    const activePads = [];
+    for (let i = 0; i < pads.length; i++) {
+      if (pads[i]) activePads.push(pads[i]);
+    }
+
+    activePads.forEach((pad, idx) => {
+      // Check buttons (edge-triggered)
+      pad.buttons.forEach((btn, bIdx) => {
+        const key = `${idx}_${bIdx}`;
+        const down = btn && btn.pressed;
+        if (down && !prevButtons[key]) {
+          anyButtonPressed = true;
+          if (bIdx === 0) btnAPressed = true; // A / Cross
+          if (bIdx === 1) btnBPressed = true; // B / Circle
+        }
+        prevButtons[key] = down;
+      });
+
+      // Analog joysticks only (axes 1 = Left Stick Y, axes 3 = Right Stick Y)
+      const ly = pad.axes[1] || 0;
+      const ry = pad.axes[3] || 0;
+
+      if (Math.abs(ly) > 0.18) {
+        anyStickMoved = true;
+        if (idx === 0) p1StickY = ly;
+        else if (idx === 1) p2StickY = ly;
+      }
+
+      if (Math.abs(ry) > 0.18) {
+        anyStickMoved = true;
+        if (idx === 0 && activePads.length === 1) {
+          p2StickY = ry; // Dual-stick single controller support
+        }
+      }
+    });
+
+    // Bypass DOS prompt without keyboard via joystick tilt or button press
+    if (state === 'DOS' && (anyStickMoved || anyButtonPressed)) {
+      enterAttractMode();
+      return { p1StickY: 0, p2StickY: 0 };
+    }
+
+    // A = 1 Player, B = 2 Players
+    if (state === 'ATTRACT' || state === 'OVER') {
+      if (btnAPressed) startMatch(false);
+      else if (btnBPressed) startMatch(true);
+    }
+
+    return { p1StickY, p2StickY };
+  }
+
+  function enterAttractMode() {
+    dosBoot.classList.add('hidden');
+    canvas.style.display = 'block';
+    state = 'ATTRACT';
+    p1.score = 0;
+    p2.score = 0;
+    serveBall(1);
+    requestAnimationFrame(loop);
+  }
+
+  function startMatch(isTwoPlayer) {
+    twoPlayer = isTwoPlayer;
+    p1.score = 0;
+    p2.score = 0;
+    p1.y = (H - PADDLE_H) / 2;
+    p2.y = (H - PADDLE_H) / 2;
+    state = 'PLAY';
+    tone(488, 0.12);
+    serveBall(Math.random() < 0.5 ? 1 : -1);
+  }
+
+  function serveBall(dir) {
+    ball.x = W / 2 - ball.size / 2;
+    ball.y = 24 + Math.random() * (H - 48);
+    ball.speed = BASE_SPEED;
+    const angle = (Math.random() * 0.7 - 0.35);
+    ball.vx = Math.cos(angle) * ball.speed * dir;
+    ball.vy = Math.sin(angle) * ball.speed;
+    ball.serveTimer = state === 'PLAY' ? 45 : 0;
+  }
+
+  // --- AUTHENTIC 1972 8-SEGMENT PADDLE DEFLECTION + +0.01 INCREMENT ---
+  function handlePaddleBounce(paddle, dir) {
+    // Increase ball speed incrementally by +0.01 per hit
+    ball.speed += SPEED_INCREMENT;
+
+    // 8 discrete vertical segments like the 1972 arcade hardware
+    const relY = (ball.y + ball.size / 2) - paddle.y;
+    let seg = Math.floor((relY / PADDLE_H) * 8);
+    seg = Math.max(0, Math.min(7, seg));
+
+    // Authentic deflection angles from center outward
+    const angles = [-0.82, -0.58, -0.34, -0.12, 0.12, 0.34, 0.58, 0.82];
+    const theta = angles[seg];
+
+    ball.vx = Math.cos(theta) * ball.speed * dir;
+    ball.vy = Math.sin(theta) * ball.speed;
+
+    if (state === 'PLAY') tone(488, 0.05);
+  }
+
+  function update() {
+    const { p1StickY, p2StickY } = pollGamepads();
+    if (state === 'DOS') return;
+
+    if (state === 'ATTRACT') {
+      // Attract mode: ball bounces continuously across open screen
+      ball.x += ball.vx;
+      ball.y += ball.vy;
+      if (ball.y <= 0 || ball.y + ball.size >= H) {
+        ball.y = Math.max(0, Math.min(H - ball.size, ball.y));
+        ball.vy *= -1;
+      }
+      if (ball.x <= 0 || ball.x + ball.size >= W) {
+        ball.x = Math.max(0, Math.min(W - ball.size, ball.x));
+        ball.vx *= -1;
+      }
+      return;
+    }
+
+    if (state === 'OVER') return;
+
+    // Player 1 movement (W/S or Left Joystick)
+    if (keys['w']) p1.y -= PADDLE_SPEED;
+    if (keys['s']) p1.y += PADDLE_SPEED;
+    if (p1StickY !== 0) p1.y += p1StickY * PADDLE_SPEED * 1.25;
+
+    // Player 2 movement (ArrowUp/ArrowDown or Joystick OR 1972 tracking circuit AI)
+    if (twoPlayer) {
+      if (keys['ArrowUp']) p2.y -= PADDLE_SPEED;
+      if (keys['ArrowDown']) p2.y += PADDLE_SPEED;
+      if (p2StickY !== 0) p2.y += p2StickY * PADDLE_SPEED * 1.25;
+    } else {
+      const targetY = ball.y + ball.size / 2 - PADDLE_H / 2;
+      const diff = targetY - p2.y;
+      const aiMax = PADDLE_SPEED * 0.82;
+      if (Math.abs(diff) > 2) {
+        p2.y += Math.sign(diff) * Math.min(Math.abs(diff), aiMax);
+      }
+    }
+
+    // Authentic 1972 slight top/bottom paddle travel limits
+    p1.y = Math.max(4, Math.min(H - PADDLE_H - 4, p1.y));
+    p2.y = Math.max(4, Math.min(H - PADDLE_H - 4, p2.y));
+
+    if (ball.serveTimer > 0) {
+      ball.serveTimer--;
+      return;
+    }
+
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    // Top and bottom wall bounce (~244 Hz square wave)
+    if (ball.y <= 0) {
+      ball.y = 0;
+      ball.vy = Math.abs(ball.vy);
+      tone(244, 0.04);
+    } else if (ball.y + ball.size >= H) {
+      ball.y = H - ball.size;
+      ball.vy = -Math.abs(ball.vy);
+      tone(244, 0.04);
+    }
+
+    // Left Paddle collision
+    if (
+      ball.vx < 0 &&
+      ball.x <= p1.x + PADDLE_W &&
+      ball.x + ball.size >= p1.x &&
+      ball.y + ball.size >= p1.y &&
+      ball.y <= p1.y + PADDLE_H
+    ) {
+      ball.x = p1.x + PADDLE_W;
+      handlePaddleBounce(p1, 1);
+    }
+
+    // Right Paddle collision
+    if (
+      ball.vx > 0 &&
+      ball.x + ball.size >= p2.x &&
+      ball.x <= p2.x + PADDLE_W &&
+      ball.y + ball.size >= p2.y &&
+      ball.y <= p2.y + PADDLE_H
+    ) {
+      ball.x = p2.x - ball.size;
+      handlePaddleBounce(p2, -1);
+    }
+
+    // Scoring (~488 Hz longer tone)
+    if (ball.x + ball.size < 0) {
+      p2.score++;
+      tone(488, 0.25);
+      if (p2.score >= WIN_SCORE) {
+        state = 'OVER';
+      } else {
+        serveBall(-1);
+      }
+    } else if (ball.x > W) {
+      p1.score++;
+      tone(488, 0.25);
+      if (p1.score >= WIN_SCORE) {
+        state = 'OVER';
+      } else {
+        serveBall(1);
+      }
+    }
+  }
+
+  // --- HARDWARE 7-SEGMENT DIGIT RENDERER (1972 TTL STYLE) ---
+  const DIGIT_MAP = {
+    0: [1, 1, 1, 1, 1, 1, 0],
+    1: [0, 1, 1, 0, 0, 0, 0],
+    2: [1, 1, 0, 1, 1, 0, 1],
+    3: [1, 1, 1, 1, 0, 0, 1],
+    4: [0, 1, 1, 0, 0, 1, 1],
+    5: [1, 0, 1, 1, 0, 1, 1],
+    6: [1, 0, 1, 1, 1, 1, 1],
+    7: [1, 1, 1, 0, 0, 0, 0],
+    8: [1, 1, 1, 1, 1, 1, 1],
+    9: [1, 1, 1, 1, 0, 1, 1]
+  };
+
+  function drawDigit(num, x, y) {
+    const segs = DIGIT_MAP[num] || DIGIT_MAP[0];
+    const w = 12;
+    const h = 20;
+    const t = 3; // segment thickness
+
+    if (segs[0]) ctx.fillRect(x, y, w, t);                   // top
+    if (segs[1]) ctx.fillRect(x + w - t, y, t, h / 2 + 1);   // top-right
+    if (segs[2]) ctx.fillRect(x + w - t, y + h / 2, t, h / 2); // bottom-right
+    if (segs[3]) ctx.fillRect(x, y + h - t, w, t);           // bottom
+    if (segs[4]) ctx.fillRect(x, y + h / 2, t, h / 2);       // bottom-left
+    if (segs[5]) ctx.fillRect(x, y, t, h / 2 + 1);           // top-left
+    if (segs[6]) ctx.fillRect(x, y + (h - t) / 2, w, t);     // middle
+  }
+
+  function drawScore(score, rightEdgeX, y) {
+    const tens = Math.floor(score / 10);
+    const ones = score % 10;
+    if (tens > 0) {
+      drawDigit(tens, rightEdgeX - 28, y);
+    }
+    drawDigit(ones, rightEdgeX - 12, y);
+  }
+
+  function draw() {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+
+    // Center dashed net (authentic 1972 vertical dashes)
+    const netX = (W / 2) - 1;
+    for (let y = 4; y < H; y += 8) {
+      ctx.fillRect(netX, y, 2, 4);
+    }
+
+    // Hardware 7-segment scores
+    drawScore(p1.score, W / 2 - 22, 12);
+    drawScore(p2.score, W / 2 + 48, 12);
+
+    // Paddles (rendered during play & game over)
+    if (state === 'PLAY' || state === 'OVER') {
+      ctx.fillRect(Math.round(p1.x), Math.round(p1.y), PADDLE_W, PADDLE_H);
+      ctx.fillRect(Math.round(p2.x), Math.round(p2.y), PADDLE_W, PADDLE_H);
+    }
+
+    // Square ball
+    if (state !== 'OVER' && ball.serveTimer === 0) {
+      ctx.fillRect(Math.round(ball.x), Math.round(ball.y), ball.size, ball.size);
+    }
+
+    // Minimalist prompt text in attract / game over
+    if (state === 'ATTRACT' || state === 'OVER') {
+      ctx.font = '8px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('1 / A : 1P    2 / B : 2P', W / 2, H - 12);
+    }
+  }
+
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+</script>
+</body>
+</html>
